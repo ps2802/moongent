@@ -6,6 +6,7 @@ const axios = require('axios');
 const { Connection, Keypair, VersionedTransaction, PublicKey } = require('@solana/web3.js');
 const bs58 = require('bs58');
 const fs = require('fs');
+const { searchMarkets, formatPredictMessage } = require('./predict');
 
 // ==================== WALLET SETUP ====================
 const PRIVATE_KEY_B58 = process.env.WALLET_PRIVATE_KEY_B58;
@@ -357,6 +358,18 @@ async function handlePositions(chatId) {
   sendMessage(chatId, '📊 No active positions\n\nUse "buy TOKEN" to start trading');
 }
 
+async function handlePredict(chatId, keyword) {
+  try {
+    const result = await searchMarkets(keyword);
+    if (!result.success) {
+      return sendMessage(chatId, `❌ ${result.error}`);
+    }
+    return sendMessage(chatId, formatPredictMessage(result.market));
+  } catch (e) {
+    return sendMessage(chatId, `❌ Predict error: ${e.message}`);
+  }
+}
+
 // ==================== POLLING LOOP ====================
 async function poll() {
   console.log('🌙 Bot started');
@@ -407,7 +420,8 @@ async function poll() {
               '/balance - Check portfolio\n' +
               '/token SYMBOL - Analyze token\n' +
               '/swap AMT FROM to TO - Swap tokens\n' +
-              '/trending - Top 3 trending\n\n' +
+              '/trending - Top 3 trending\n' +
+              '/predict KEYWORD - Prediction market signal\n\n' +
               '🎯 Auto Trading:\n' +
               'buy TOKEN [+TP%] [-SL%] - Buy with auto sell\n' +
               '/positions - Show active trades\n' +
@@ -418,6 +432,9 @@ async function poll() {
           } else if (text?.match(/^\/token\s+(\w+)$/i)) {
             const symbol = text.match(/^\/token\s+(\w+)$/i)[1];
             await handleToken(chatId, symbol);
+          } else if (text?.match(/^\/predict\s+(.+)$/i)) {
+            const keyword = text.match(/^\/predict\s+(.+)$/i)[1];
+            await handlePredict(chatId, keyword);
           } else if (text === '/positions') {
             await handlePositions(chatId);
           } else if (text?.match(/^buy\s+/i)) {
