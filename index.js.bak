@@ -1,0 +1,588 @@
+require('dotenv').config();
+
+const { Telegraf, Markup } = require('telegraf');
+const {
+  getPortfolio,
+  searchToken,
+  getTokenInfo,
+  executeSwap
+} = require('./moongate');
+const { generateSwapId, storeSwap, getSwap, deleteSwap } = require('./swapCache');
+const axios = require('axios');
+const fs = require('fs');
+const {
+  trackCommand,
+  trackSwapInitiated,
+  trackSwapCompleted,
+  trackPositionCreated,
+  trackExitSet,
+  trackAutoExit,
+  trackTrendingView
+} = require('./analytics');
+
+const ALLOWED_USER_ID = parseInt(process.env.ALLOWED_TELEGRAM_USER_ID);
+const POSITIONS_FILE = './positions.json';
+const PRICE_CHECK_INTERVAL_MS = 30000; // 30 seconds
+
+const bot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN);
+
+// Middleware
+bot.use((ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId !== ALLOWED_USER_ID) {
+    return ctx.reply('⛔ Access denied.');
+  }
+  return next();
+});
+
+// ==================== STORAGE ====================
+
+function loadPositions() {
+  try {
+    if (!fs.existsSync(POSITIONS_FILE)) return {};
+    return JSON.parse(fs.readFileSync(POSITIONS_FILE, 'utf8'));
+  } catch (e) {
+    return {};
+  }
+}
+
+function savePositions(positions) {
+  fs.writeFileSync(POSITIONS_FILE, JSON.stringify(positions, null, 2));
+}
+
+function addPosition(userId, token, buyPrice, amount, symbol, mint) {
+  const positions = loadPositions();
+  if (!positions[userId]) positions[userId] = [];
+  
+  positions[userId].push({
+    id: Date.now().toString(),
+    token,
+    symbol,
+    mint,
+    buyPrice,
+    amount,
+    buyTime: new Date().toISOString(),
+    exitSet: false,
+    exitGain: null,
+    exitLoss: null
+  });
+  
+  savePositions(positions);
+  return positions[userId][positions[userId].length - 1];
+}
+
+function setExitConditions(userId, positionId, gainPercent, lossPercent) {
+  const positions = loadPositions();
+  const userPositions = positions[userId] || [];
+  const pos = userPositions.find(p => p.id === positionId);
+  
+  if (pos) {
+    pos.exitSet = true;
+    pos.exitGain = gainPercent;
+    pos.exitLoss = lossPercent;
+    savePositions(positions);
+  }
+  
+  return pos;
+}
+
+function removePosition(userId, positionId) {
+  const positions = loadPositions();
+  if (positions[userId]) {
+    positions[userId] = positions[userId].filter(p => p.id !== positionId);
+    savePositions(positions);
+  }
+}
+
+function getPositions(userId) {
+  return loadPositions()[userId] || [];
+}
+
+// ==================== PRICE MONITORING ====================
+
+async function getTokenPrice(mint) {
+  try {
+    // Use DexScreener for price
+    const response = await axios.get(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, {
+      timeout: 10000
+    });
+    
+    const pairs = response.data?.pairs || [];
+    const solanaPair = pairs.find(p => p.chainId === 'solana');
+    
+    return solanaPair ? parseFloat(solanaPair.priceUsd) : null;
+  } catch (e) {
+    console.error('Price fetch error:', e.message);
+    return null;
+  }
+}
+
+async function checkExitConditions() {
+  const positions = loadPositions();
+  
+  for (const [userId, userPositions] of Object.entries(positions)) {
+    for (const pos of userPositions) {
+      if (!pos.exitSet || pos.exited) continue;
+      
+      const currentPrice = await getTokenPrice(pos.mint);
+      if (!currentPrice) continue;
+      
+      const changePercent = ((currentPrice - pos.buyPrice) / pos.buyPrice) * 100;
+      
+      console.log(`Checking ${pos.symbol}: ${changePercent.toFixed(2)}% (target: +${pos.exitGain}% / -${pos.exitLoss}%)`);
+      
+      // Check gain target
+      if (pos.exitGain && changePercent >= pos.exitGain) {
+        console.log(`🎯 GAIN TARGET HIT: ${pos.symbol} at +${changePercent.toFixed(2)}%`);
+        await executeAutoSell(userId, pos, currentPrice, changePercent, 'gain');
+      }
+      // Check loss limit
+      else if (pos.exitLoss && changePercent <= -pos.exitLoss) {
+        console.log(`🛑 STOP LOSS HIT: ${pos.symbol} at ${changePercent.toFixed(2)}%`);
+        await executeAutoSell(userId, pos, currentPrice, changePercent, 'loss');
+      }
+    }
+  }
+}
+
+async function executeAutoSell(userId, position, currentPrice, changePercent, reason) {
+  try {
+    // Get USDC mint
+    const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    
+    // Execute swap to USDC
+    const result = await executeSwap({
+      inputMint: position.mint,
+      inputDecimals: 9, // Assume 9, should fetch from token
+      inputSymbol: position.symbol,
+      outputMint: usdcMint,
+      outputDecimals: 6,
+      outputSymbol: 'USDC',
+      inputAmount: position.amount,
+      slippagePercentage: 200 // 2% for faster execution
+    });
+    
+    if (result.success) {
+      // Mark as exited
+      const positions = loadPositions();
+      const pos = positions[userId].find(p => p.id === position.id);
+      if (pos) {
+        pos.exited = true;
+        pos.exitPrice = currentPrice;
+        pos.exitTime = new Date().toISOString();
+        pos.exitReason = reason;
+        savePositions(positions);
+      }
+      
+      // Notify user
+      const emoji = reason === 'gain' ? '🎯' : '🛑';
+      const msg = `${emoji} *AUTO-${reason.toUpperCase()} EXECUTED*\n\n` +
+                  `Sold: ${position.amount} ${position.symbol}\n` +
+                  `Entry: $${position.buyPrice.toFixed(6)}\n` +
+                  `Exit: $${currentPrice.toFixed(6)}\n` +
+                  `P&L: ${changePercent > 0 ? '+' : ''}${changePercent.toFixed(2)}%\n\n` +
+                  `Tx: \`${result.data.signature}\``;
+      
+      await bot.telegram.sendMessage(userId, msg, { parse_mode: 'Markdown' });
+    }
+  } catch (e) {
+    console.error('Auto-sell failed:', e.message);
+  }
+}
+
+// Start price monitoring
+setInterval(checkExitConditions, PRICE_CHECK_INTERVAL_MS);
+
+// ==================== COMMANDS ====================
+
+// TRENDING - Show top 3
+bot.command('trending', async (ctx) => {
+  await handleTrending(ctx);
+});
+
+bot.hears(/^trending$/i, async (ctx) => {
+  await handleTrending(ctx);
+});
+
+async function handleTrending(ctx) {
+  ctx.reply('🔥 Fetching top trending...');
+  
+  try {
+    // Use DexScreener trending endpoint
+    const response = await axios.get('https://api.dexscreener.com/token-boosts/top/v1', {
+      timeout: 10000
+    });
+    
+    let tokens = response.data?.filter(t => t.chainId === 'solana').slice(0, 3);
+    
+    if (!tokens || tokens.length === 0) {
+      return ctx.reply('❌ No trending tokens found.');
+    }
+    
+    // Track trending view
+    trackCommand('trending');
+    trackTrendingView(tokens.map(t => ({ symbol: t.tokenAddress?.slice(0, 8) })));
+    
+    // Fetch price data for each token
+    const enrichedTokens = [];
+    for (const t of tokens) {
+      try {
+        const priceRes = await axios.get(`https://api.dexscreener.com/latest/dex/tokens/${t.tokenAddress}`, { timeout: 5000 });
+        const pair = priceRes.data?.pairs?.find(p => p.chainId === 'solana');
+        
+        enrichedTokens.push({
+          ...t,
+          symbol: pair?.baseToken?.symbol || t.tokenAddress.slice(0, 8),
+          name: pair?.baseToken?.name || 'Unknown',
+          priceChange: pair?.priceChange?.h24 || 0,
+          volume24h: pair?.volume?.h24 || 0,
+          marketCap: pair?.marketCap || 0,
+          priceUsd: pair?.priceUsd || 0
+        });
+      } catch (e) {
+        // Fallback if price fetch fails
+        enrichedTokens.push({
+          ...t,
+          symbol: t.tokenAddress.slice(0, 8),
+          name: 'Unknown',
+          priceChange: 0,
+          volume24h: 0,
+          marketCap: 0,
+          priceUsd: 0
+        });
+      }
+    }
+    
+    // Store in session
+    ctx.session = { trending: enrichedTokens };
+    
+    let msg = '🔥 *TOP 3 TRENDING (24h)*\n\n';
+    
+    enrichedTokens.forEach((t, i) => {
+      const change = t.priceChange || 0;
+      const emoji = change >= 0 ? '🟢' : '🔴';
+      msg += `${i + 1}. *${t.symbol}* — ${t.name.slice(0, 20)}\n`;
+      msg += `   ${emoji} ${change >= 0 ? '+' : ''}${change.toFixed(1)}% 24h\n`;
+      msg += `   💧 Vol: $${((t.volume24h || 0) / 1e6).toFixed(1)}M\n`;
+      msg += `   👥 MCAP: $${((t.marketCap || 0) / 1e6).toFixed(1)}M\n\n`;
+    });
+    
+    msg += 'Reply 1, 2, or 3 to select a token to buy.';
+    
+    ctx.reply(msg, { parse_mode: 'Markdown' });
+  } catch (e) {
+    console.error('Trending error:', e.message);
+    ctx.reply('❌ Error fetching trending. Try again.');
+  }
+}
+
+// BUYTREND - Ask to buy fastest growing
+bot.command('buytrend', async (ctx) => {
+  ctx.reply('🔥 Fetching top trending token...');
+  
+  try {
+    const response = await axios.get('https://api.dexscreener.com/token-boosts/top/v1', {
+      timeout: 10000
+    });
+    
+    const tokens = response.data?.filter(t => t.chainId === 'solana');
+    if (!tokens.length) return ctx.reply('❌ No trending tokens.');
+    
+    // Get first token and fetch its price data
+    const topToken = tokens[0];
+    
+    // Fetch symbol from DexScreener
+    let symbol = topToken.tokenAddress.slice(0, 8);
+    let priceUsd = 0;
+    let priceChange = 0;
+    let name = 'Unknown';
+    
+    try {
+      const priceRes = await axios.get(`https://api.dexscreener.com/latest/dex/tokens/${topToken.tokenAddress}`, { timeout: 5000 });
+      const pair = priceRes.data?.pairs?.find(p => p.chainId === 'solana');
+      symbol = pair?.baseToken?.symbol || symbol;
+      name = pair?.baseToken?.name || name;
+      priceUsd = pair?.priceUsd || 0;
+      priceChange = pair?.priceChange?.h24 || 0;
+    } catch (e) {
+      // Use truncated address as fallback
+    }
+    
+    // Store and prompt for amount
+    ctx.session.selectedToken = {
+      symbol: symbol,
+      mint: topToken.tokenAddress,
+      name: name,
+      priceUsd: priceUsd,
+      priceChange: priceChange
+    };
+    ctx.session.awaitingAmount = true;
+    
+    ctx.reply(
+      `🚀 *FASTEST GROWING: ${symbol}*\n\n` +
+      `Price: $${priceUsd.toFixed(6)}\n` +
+      `24h: ${priceChange >= 0 ? '+' : ''}${priceChange.toFixed(1)}%\n\n` +
+      `💰 *How much USDC do you want to buy?*\n\n` +
+      `Reply with a number (e.g., 5, 10, 50)`,
+      { parse_mode: 'Markdown' }
+    );
+    
+  } catch (e) {
+    ctx.reply('❌ Error: ' + e.message);
+  }
+});
+
+// BUY with amount
+async function executeBuy(ctx, amount, fromSymbol, toSymbol, toMint, source = 'manual') {
+  // Track swap initiation
+  trackSwapInitiated('USDC', toSymbol, amount, source);
+  
+  // Get USDC
+  const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  
+  // Search for output token to get mint and decimals
+  const searchResult = await searchToken(toSymbol);
+  if (!searchResult.success) {
+    trackSwapCompleted('USDC', toSymbol, amount, false, 'Token not found');
+    throw new Error('Token not found');
+  }
+  
+  const token = searchResult.data.results?.[0];
+  if (!token) {
+    trackSwapCompleted('USDC', toSymbol, amount, false, 'Token not found');
+    throw new Error('Token not found');
+  }
+  
+  // Execute swap
+  const result = await executeSwap({
+    inputMint: usdcMint,
+    inputDecimals: 6,
+    inputSymbol: 'USDC',
+    outputMint: token.mint || token.address,
+    outputDecimals: token.decimals || 9,
+    outputSymbol: toSymbol,
+    inputAmount: amount
+  });
+  
+  if (result.success) {
+    // Track successful swap
+    trackSwapCompleted('USDC', toSymbol, amount, true);
+    
+    // Get current price for position tracking
+    const currentPrice = await getTokenPrice(token.mint || token.address);
+    
+    // Store position
+    const position = addPosition(
+      ctx.from.id,
+      token.tokenSymbol || toSymbol,
+      currentPrice || 0,
+      amount / (currentPrice || 1), // Approximate token amount
+      toSymbol,
+      token.mint || token.address
+    );
+    
+    // Track position creation
+    trackPositionCreated(toSymbol, amount, currentPrice);
+    
+    ctx.reply(
+      `✅ *BOUGHT ${toSymbol}*\n\n` +
+      `Amount: ~$${amount} USDC worth\n` +
+      `Price: $${currentPrice?.toFixed(6) || 'N/A'}\n` +
+      `Position ID: \`${position.id}\`\n\n` +
+      `Use \`/setexit ${position.id} 20 5\` to auto-sell at +20% or -5%`,
+      { parse_mode: 'Markdown' }
+    );
+    
+    return position;
+  } else {
+    // Track failed swap
+    trackSwapCompleted('USDC', toSymbol, amount, false, result.error);
+    throw new Error(result.error);
+  }
+}
+
+// SETEXIT - Set exit conditions
+bot.command('setexit', async (ctx) => {
+  const args = ctx.message.text.split(' ').slice(1);
+  if (args.length !== 3) {
+    return ctx.reply('Usage: /setexit <position_id> <gain%> <loss%>\nExample: /setexit 123456789 20 5');
+  }
+  
+  const [positionId, gain, loss] = args;
+  
+  const position = setExitConditions(ctx.from.id, positionId, parseFloat(gain), parseFloat(loss));
+  
+  if (position) {
+    ctx.reply(
+      `🎯 *EXIT CONDITIONS SET*\n\n` +
+      `Token: ${position.symbol}\n` +
+      `Entry: $${position.buyPrice.toFixed(6)}\n` +
+      `Sell at: +${gain}% gain OR -${loss}% loss\n\n` +
+      `Monitoring every 30 seconds...`,
+      { parse_mode: 'Markdown' }
+    );
+  } else {
+    ctx.reply('❌ Position not found. Use /positions to see your open positions.');
+  }
+});
+
+// POSITIONS - Show open positions
+bot.command('positions', async (ctx) => {
+  const positions = getPositions(ctx.from.id).filter(p => !p.exited);
+  
+  if (positions.length === 0) {
+    return ctx.reply('💨 No open positions. Use /buytrend or reply to /trending with 1, 2, or 3.');
+  }
+  
+  let msg = '📊 *YOUR POSITIONS*\n\n';
+  
+  for (const pos of positions) {
+    const currentPrice = await getTokenPrice(pos.mint);
+    const change = currentPrice ? ((currentPrice - pos.buyPrice) / pos.buyPrice * 100).toFixed(2) : '?';
+    const exitStatus = pos.exitSet ? `🎯 ${pos.exitGain}% / 🛑 ${pos.exitLoss}%` : '⚪ No exit set';
+    
+    msg += `*${pos.symbol}* — ${change > 0 ? '+' : ''}${change}%\n`;
+    msg += `Entry: $${pos.buyPrice.toFixed(6)}\n`;
+    msg += `ID: \`${pos.id}\`\n`;
+    msg += `${exitStatus}\n\n`;
+  }
+  
+  ctx.reply(msg, { parse_mode: 'Markdown' });
+});
+
+// Handle number replies for trending - ask for amount
+bot.hears(/^[123]$/, async (ctx) => {
+  if (!ctx.session?.trending) return;
+  
+  const idx = parseInt(ctx.match[0]) - 1;
+  const token = ctx.session.trending[idx];
+  
+  if (token) {
+    const symbol = token.symbol || token.tokenAddress.slice(0, 8);
+    
+    // Store selected token and prompt for amount
+    ctx.session.selectedToken = {
+      symbol: symbol,
+      mint: token.tokenAddress,
+      name: token.name || symbol
+    };
+    ctx.session.awaitingAmount = true;
+    
+    ctx.reply(
+      `📊 *${symbol}* — ${token.name || ''}\n\n` +
+      `Price: $${(token.priceUsd || 0).toFixed(6)}\n` +
+      `24h: ${token.priceChange >= 0 ? '+' : ''}${(token.priceChange || 0).toFixed(1)}%\n\n` +
+      `💰 *How much USDC do you want to buy?*\n\n` +
+      `Reply with a number (e.g., 5, 10, 50)`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+});
+
+// Handle amount input for buy
+bot.hears(/^\d+(\.\d+)?$/, async (ctx) => {
+  // Only process if we're waiting for an amount
+  if (!ctx.session?.awaitingAmount || !ctx.session?.selectedToken) return;
+  
+  const amount = parseFloat(ctx.match[0]);
+  const token = ctx.session.selectedToken;
+  
+  if (amount <= 0) {
+    return ctx.reply('❌ Amount must be greater than 0');
+  }
+  
+  if (amount > 200) {
+    return ctx.reply('❌ Max $200 per swap for demo');
+  }
+  
+  // Clear awaiting flag
+  ctx.session.awaitingAmount = false;
+  
+  ctx.reply(`🛒 Buying $${amount} USDC worth of ${token.symbol}...`);
+  
+  try {
+    await executeBuy(ctx, amount, 'USDC', token.symbol, token.mint);
+  } catch (e) {
+    ctx.reply('❌ Buy failed: ' + e.message);
+  }
+});
+
+// SELL command
+bot.command('sell', async (ctx) => {
+  const args = ctx.message.text.split(' ').slice(1);
+  if (args.length < 2) {
+    return ctx.reply('Usage: /sell <symbol> <amount>\nExample: /sell BONK 1000');
+  }
+  
+  const [symbol, amount] = [args[0].toUpperCase(), parseFloat(args[1])];
+  
+  ctx.reply(`🔄 Selling ${amount} ${symbol}...`);
+  
+  try {
+    // Search token
+    const searchResult = await searchToken(symbol);
+    if (!searchResult.success) throw new Error('Token not found');
+    
+    const token = searchResult.data.results?.[0];
+    if (!token) throw new Error('Token not found');
+    
+    // Sell to USDC
+    const result = await executeSwap({
+      inputMint: token.mint || token.address,
+      inputDecimals: token.decimals || 9,
+      inputSymbol: symbol,
+      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      outputDecimals: 6,
+      outputSymbol: 'USDC',
+      inputAmount: amount
+    });
+    
+    if (result.success) {
+      ctx.reply(`✅ *SOLD ${symbol}*\n\nTx: \`${result.data.signature}\``, { parse_mode: 'Markdown' });
+    } else {
+      throw new Error(result.error);
+    }
+  } catch (e) {
+    ctx.reply('❌ Sell failed: ' + e.message);
+  }
+});
+
+// START
+bot.command('start', (ctx) => {
+  ctx.reply(
+    '🌙 *STRATEGY BOT*\n\n' +
+    '*How it works:*\n' +
+    '• *Buy* = Swap USDC → Token\n' +
+    '• *Sell* = Swap Token → USDC\n\n' +
+    '*Commands:*\n' +
+    '`/trending` — Show top 3 trending\n' +
+    '`/buytrend` — Auto-buy fastest growing\n' +
+    '`/positions` — See your positions\n' +
+    '`/setexit <id> <gain%> <loss%>` — Auto-sell\n' +
+    '`/sell <symbol> <amount>` — Manual sell\n\n' +
+    '*Auto-exit:* Set +20% / -5% and walk away.',
+    { parse_mode: 'Markdown' }
+  );
+});
+
+// Error handling
+bot.catch((err, ctx) => {
+  console.error('Bot error:', err);
+});
+
+// Start
+console.log('🌙 Strategy Bot Starting...');
+console.log('Features: Trending + Auto-buy + Auto-sell monitoring');
+
+bot.launch({
+  dropPendingUpdates: true,
+  polling: { timeout: 5 }
+}).then(() => {
+  console.log('✅ Bot running. Price monitoring every 30s.');
+}).catch(err => {
+  console.error('Failed:', err);
+  process.exit(1);
+});
+
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));

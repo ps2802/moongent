@@ -1,0 +1,102 @@
+{
+  "timestamp": "2026-02-27T17:12:37.654Z",
+  "results": {
+    "pass": [
+      {
+        "test": "MOONGATE_JWT is set",
+        "note": "Length: 11447 chars"
+      },
+      {
+        "test": "TELEGRAM_BOT_TOKEN is set",
+        "note": ""
+      },
+      {
+        "test": "ALLOWED_TELEGRAM_USER_ID is set",
+        "note": "User ID: 5788081138"
+      },
+      {
+        "test": "Balance API responds",
+        "note": "1713ms"
+      },
+      {
+        "test": "Found 0 tokens in portfolio",
+        "note": ""
+      },
+      {
+        "test": "Token search API responds",
+        "note": "260ms"
+      },
+      {
+        "test": "Token info API responds",
+        "note": "443ms"
+      },
+      {
+        "test": "Token info: Mintable flag",
+        "note": "Value: false"
+      },
+      {
+        "test": "Token info: Freezable flag",
+        "note": "Value: false"
+      },
+      {
+        "test": "Token info: Locked liquidity %",
+        "note": "Value: false"
+      },
+      {
+        "test": "Token info: Sniper %",
+        "note": "Value: false"
+      },
+      {
+        "test": "Token info: Dev holders %",
+        "note": "Value: false"
+      },
+      {
+        "test": "Timeout configured",
+        "note": "10000ms (10 seconds)"
+      },
+      {
+        "test": "All API calls complete within timeout",
+        "note": ""
+      },
+      {
+        "test": "Decimals come from API",
+        "note": "Fetched via /api/tokens/search"
+      },
+      {
+        "test": "Password is empty string",
+        "note": "For server-side MPC signing"
+      },
+      {
+        "test": "Slippage in basis points",
+        "note": "100 = 1%"
+      }
+    ],
+    "fail": [
+      {
+        "test": "USDC in portfolio",
+        "note": "No USDC found"
+      },
+      {
+        "test": "Returns token results",
+        "note": "Empty array"
+      },
+      {
+        "test": "Token info: Price",
+        "note": "MISSING"
+      },
+      {
+        "test": "Token info: Market cap",
+        "note": "MISSING"
+      },
+      {
+        "test": "Token info: Liquidity",
+        "note": "MISSING"
+      }
+    ],
+    "notes": []
+  },
+  "summary": {
+    "passed": 17,
+    "failed": 5
+  }
+}
